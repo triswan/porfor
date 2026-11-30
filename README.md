@@ -19,6 +19,7 @@ Cocok untuk menggantikan `ssh-port-forwarder` bawaan yang hanya mendukung satu p
 2. **Dua Mode Mesin Forwarding (Engine)**:
    - **Paramiko (Built-in)**: Pure Python port forwarding via `direct-tcpip`, menangani autentikasi Password, Private Key (`.pem`, `.key`, `id_rsa`), atau SSH Agent langsung di dalam GUI tanpa perlu terminal eksternal.
    - **OpenSSH (CLI `ssh`)**: Menjalankan subprocess perintah `ssh -N -L ...` standar sistem dan menampilkan output log secara langsung.
+     Jika proses OpenSSH berhenti dengan kode exit 255, aplikasi mencoba menyambungkan ulang setiap 5 detik, maksimal 5 kali setelah koneksi awal. Jika semua percobaan gagal, aplikasi mengirim notifikasi desktop native melalui Plyer, dengan popup Tkinter sebagai fallback.
 
 3. **Smart SSH Command Parser & Generator**:
    - **Live Command Preview**: Preview perintah SSH otomatis diperbarui setiap kali port ditambah/diubah.
@@ -51,7 +52,7 @@ cd ~/src/python/pf
 source venv/bin/activate
 
 # Install dependensi jika belum ada
-pip install paramiko
+pip install -r requirements.txt
 ```
 
 ---

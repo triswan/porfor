@@ -23,6 +23,12 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
+# Try importing Plyer for native desktop notifications
+try:
+    from plyer import notification as native_notification
+except ImportError:
+    native_notification = None
+
 # Try importing paramiko
 try:
     import paramiko
@@ -430,35 +436,105 @@ class ParamikoForwarder:
 class OpenSSHForwarder:
     """Runs native 'ssh -N -L ...' subprocess and pipes logs."""
 
-    def __init__(self, log_cb, status_cb):
+    RECONNECT_DELAY = 5
+    MAX_RETRIES = 5
+
+    def __init__(self, log_cb, status_cb, notify_cb=None):
         self.log = log_cb
         self.set_status = status_cb
+        self.notify = notify_cb
         self.process = None
-        self.stop_requested = False
+        self.stop_event = threading.Event()
+        self.stop_event.set()
+        self.process_lock = threading.Lock()
 
     def is_running(self):
         return self.process is not None and self.process.poll() is None
 
     def start(self, cmd_args):
-        self.stop_requested = False
+        stop_event = threading.Event()
+        with self.process_lock:
+            self.stop_event = stop_event
         self.log(f"Menjalankan OpenSSH: {' '.join(cmd_args)}", "info")
         self.set_status("OpenSSH Running", "active")
 
-        try:
-            self.process = subprocess.Popen(
-                cmd_args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1
-            )
-        except Exception as e:
-            self.set_status("OpenSSH Error", "error")
-            raise RuntimeError(f"Gagal menjalankan ssh: {e}")
+        process = self._launch_process(cmd_args, stop_event)
+        if process is None:
+            return
+        threading.Thread(
+            target=self._monitor_proc, args=(process, cmd_args, stop_event), daemon=True
+        ).start()
 
-        threading.Thread(target=self._read_pipe, args=(self.process.stdout, "info"), daemon=True).start()
-        threading.Thread(target=self._read_pipe, args=(self.process.stderr, "warning"), daemon=True).start()
-        threading.Thread(target=self._monitor_proc, daemon=True).start()
+    def _launch_process(self, cmd_args, stop_event):
+        with self.process_lock:
+            if self.stop_event is not stop_event or stop_event.is_set():
+                return None
+            try:
+                process = subprocess.Popen(
+                    cmd_args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1
+                )
+            except Exception as e:
+                self.set_status("OpenSSH Error", "error")
+                raise RuntimeError(f"Gagal menjalankan ssh: {e}")
+            self.process = process
+
+        threading.Thread(target=self._read_pipe, args=(process.stdout, "info"), daemon=True).start()
+        threading.Thread(target=self._read_pipe, args=(process.stderr, "warning"), daemon=True).start()
+        return process
+
+    def _monitor_proc(self, process, cmd_args, stop_event):
+        retries = 0
+        while True:
+            code = process.wait()
+            if stop_event.is_set():
+                return
+
+            if code == 0:
+                self.log("Proses SSH selesai secara normal.", "info")
+                self.set_status("SSH Stopped", "idle")
+                return
+
+            self.log(f"Proses SSH berhenti dengan kode exit: {code}", "error")
+            if code != 255:
+                self.set_status("SSH Error", "error")
+                return
+
+            if retries >= self.MAX_RETRIES:
+                message = (
+                    f"Koneksi SSH gagal setelah {self.MAX_RETRIES} percobaan reconnect."
+                )
+                self.log(message, "error")
+                self.set_status("SSH Error", "error")
+                if self.notify:
+                    self.notify("Reconnect SSH Gagal", message)
+                return
+
+            retries += 1
+            self.log(
+                f"Koneksi SSH terputus. Percobaan reconnect {retries}/{self.MAX_RETRIES} "
+                f"dalam {self.RECONNECT_DELAY} detik...",
+                "warning",
+            )
+            self.set_status("SSH Reconnecting", "connecting")
+            if stop_event.wait(self.RECONNECT_DELAY):
+                return
+
+            try:
+                process = self._launch_process(cmd_args, stop_event)
+            except RuntimeError as e:
+                if not stop_event.is_set():
+                    self.log(f"Gagal menjalankan ulang SSH: {e}", "error")
+                    self.set_status("SSH Error", "error")
+                return
+            if process is None:
+                return
+
+            self.log("Mencoba menyambungkan kembali melalui OpenSSH...", "info")
+            self.set_status("OpenSSH Running", "active")
 
     def _read_pipe(self, pipe, tag):
         try:
@@ -469,28 +545,21 @@ class OpenSSHForwarder:
         except Exception:
             pass
 
-    def _monitor_proc(self):
-        code = self.process.wait()
-        if not self.stop_requested:
-            if code == 0:
-                self.log("Proses SSH selesai secara normal.", "info")
-                self.set_status("SSH Stopped", "idle")
-            else:
-                self.log(f"Proses SSH berhenti dengan kode exit: {code}", "error")
-                self.set_status("SSH Error", "error")
-
     def stop(self):
-        self.stop_requested = True
-        if self.process and self.process.poll() is None:
+        with self.process_lock:
+            stop_event = self.stop_event
+            stop_event.set()
+            process = self.process
+            self.process = None
+        if process and process.poll() is None:
             try:
-                self.process.terminate()
-                self.process.wait(timeout=2)
+                process.terminate()
+                process.wait(timeout=2)
             except Exception:
                 try:
-                    self.process.kill()
+                    process.kill()
                 except Exception:
                     pass
-        self.process = None
         self.set_status("SSH Stopped", "idle")
 
 
@@ -504,7 +573,9 @@ class SSHMultiPortForwarderApp:
         # State
         self.is_forwarding = False
         self.paramiko_engine = ParamikoForwarder(self.log, self.update_status_badge, self.update_port_status)
-        self.openssh_engine = OpenSSHForwarder(self.log, self.update_status_badge)
+        self.openssh_engine = OpenSSHForwarder(
+            self.log, self.update_status_badge, self.show_notification
+        )
         self.profiles = {}
         self.current_profile_key = "default"
         self.next_port_id = 1
@@ -1475,6 +1546,27 @@ class SSHMultiPortForwarderApp:
     # ==========================
     # Logging
     # ==========================
+    def show_notification(self, title, message):
+        def _show():
+            if native_notification is not None:
+                try:
+                    native_notification.notify(
+                        title=title,
+                        message=message,
+                        app_name="SSH Multi-Port Forwarder",
+                        timeout=10,
+                    )
+                    return
+                except Exception as e:
+                    self.log(f"Notifikasi desktop gagal: {e}", "warning")
+            else:
+                self.log(
+                    "Plyer tidak tersedia; menggunakan popup Tkinter.", "warning"
+                )
+            messagebox.showerror(title, message)
+
+        self.root.after(0, _show)
+
     def log(self, message, tag="info"):
         def _do():
             self.log_text.config(state=tk.NORMAL)
